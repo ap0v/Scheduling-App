@@ -17,3 +17,5 @@ backend/.env
 *.iml
 .DS_Store
 *.log
+
+docs/ignore
