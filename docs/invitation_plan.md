@@ -2,7 +2,7 @@
 
 ## Goal
 
-The creator of an event can invite people with one shareable link. Recipients don't need an account. They can accept or decline, and the creator sees who is coming. An event without a set date is **tentative**: recipients mark when they're free within a date range, and the creator picks the final time with help from the app.
+The creator of an event can invite people with one shareable link. Recipients don't need an account. They can accept, say maybe or decline, and the creator sees who is coming. An event without a set date is **tentative**: recipients mark when they're free within a date range, and the creator picks the final time with help from the app.
 
 ## Decisions
 
@@ -17,6 +17,9 @@ The creator of an event can invite people with one shareable link. Recipients do
 | Guest availability input | A drag-to-select grid of days × 30-minute blocks covering the date range. |
 | Picking the final time | The app highlights the times when the most guests are free, and the creator confirms one. The event then becomes a normal dated event. |
 | Guest database access | Guest actions go through a few Postgres functions marked `SECURITY DEFINER`. Each one checks the invite link itself and does one narrow job. Only the `anon` role can call them, and the backend calls them with the publishable key. No secret key is added anywhere. |
+| Guest responses | Accept, Maybe or Decline. Maybe is stored as the existing `tentative` value of `response_status` (the iCalendar name) and is always shown as "Maybe", so it isn't confused with tentative events. |
+| Same email, different browser | Rejected with "You've already responded to this invitation. Ask the organizer if you need to change it." The creator can delete the old response. Replacing it would let anyone overwrite another guest's answer if they knew that guest's email. |
+| Responses per link | At most 200, enforced in the database function. |
 | Sending email | Emails are queued in the database and sent by a scheduled database job, so the organizer's address never leaves the database and the backend needs no email code. |
 
 ## User flows
@@ -38,7 +41,7 @@ The creator of an event can invite people with one shareable link. Recipients do
 ### Guest: respond to a dated event
 
 1. The guest opens the link and sees the event's title, date and time, location and description. They never see the creator's wider calendar.
-2. They enter their name and email and choose **Accept** or **Decline**.
+2. They enter their name and email and choose **Accept**, **Maybe** or **Decline**.
 3. The app saves the response and stores an edit token in the browser.
 4. If they reopen the link in the same browser, their response is shown and they can change it.
 
@@ -56,7 +59,7 @@ The creator of an event can invite people with one shareable link. Recipients do
 3. The creator picks a suggested time or any other time in the range, and confirms.
 4. The event gets real start and end times and status `confirmed`, and appears on the calendar.
 5. Each guest's response is set from their availability: accepted if they were free for the chosen time, otherwise needs action.
-6. Every guest is emailed the confirmed time with the invite link, so they can still accept or decline.
+6. Every guest is emailed the confirmed time with the invite link, so they can still accept, say maybe or decline.
 
 ## Data model changes
 
@@ -107,7 +110,7 @@ Add to the `permitAll` rules in [SecurityConfiguration.java](../backend/src/main
 | Endpoint | Purpose |
 | --- | --- |
 | `GET /api/v1/invites/{token}` | Event details for the invite page, plus the tentative window if there is one. If the request carries a valid edit token, also returns the guest's current response. |
-| `POST /api/v1/invites/{token}/responses` | Submit name, email, accept/decline and, for tentative events, availability ranges. Returns the edit token. |
+| `POST /api/v1/invites/{token}/responses` | Submit name, email, response (accept, maybe or decline) and, for tentative events, availability ranges. Returns the edit token. |
 | `PATCH /api/v1/invites/{token}/responses/me` | Update the guest's response. Requires the edit token. |
 
 #### How guest endpoints reach the database
@@ -170,18 +173,16 @@ Because emails are queued in the same transaction as the response, a failed send
 - **Invite page:** a new public route such as `/invite/[token]` that works without signing in. It shows event details, the response form and, for tentative events, the availability grid. The grid must work with touch on phones.
 - **Creator availability view:** the combined grid, ranked suggestions and a Confirm button.
 
-## Open questions
+## Out of scope for now
 
-- **Same email, different browser:** if someone responds with an email that already has a response, but without that response's edit token, should the app reject it ("You've already responded"), replace the old response, or keep both and flag them to the creator? Replacing would let anyone overwrite someone else's answer if they know their email.
-- **Guest limit:** should there be a maximum number of responses per link?
-- **"Maybe" option:** should guests have a third choice besides Accept and Decline? Note that `response_status` already has a value called `tentative` meaning "maybe", which is easy to confuse with tentative events.
-- **Changes after confirmation:** if the creator changes the time of an event after guests have accepted, should guests be emailed and their responses reset?
-- **Response deadline:** should tentative events have an optional "respond by" date, after which the link stops accepting availability?
+- **Changes after confirmation:** if the creator changes the time of an event after guests have responded, guests aren't emailed and their responses aren't reset.
+- **Response deadline:** tentative events have no "respond by" date. The link accepts availability until the creator confirms a time or turns off the link.
+- **Maybe for availability:** on tentative events, guests mark only when they're free. There's no separate "free if needed" marking.
 
 ## Suggested build order
 
 1. Database migrations for the new tables and columns, with RLS policies.
-2. Invite link creation and the guest accept/decline flow for dated events.
+2. Invite link creation and the guest Accept/Maybe/Decline flow for dated events.
 3. Creator email notifications.
 4. Tentative events: editor option, guest availability grid, creator availability view and confirmation.
 5. Confirmation emails to guests.
