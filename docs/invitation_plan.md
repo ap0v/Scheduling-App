@@ -16,6 +16,8 @@ The creator of an event can invite people with one shareable link. Recipients do
 | Tentative event setup | The creator sets a date range and a duration (for example: "between Jan 5 and Jan 18, lasting 2 hours"). |
 | Guest availability input | A drag-to-select grid of days × 30-minute blocks covering the date range. |
 | Picking the final time | The app highlights the times when the most guests are free, and the creator confirms one. The event then becomes a normal dated event. |
+| Guest database access | Guest actions go through a few Postgres functions marked `SECURITY DEFINER`. Each one checks the invite link itself and does one narrow job. Only the `anon` role can call them, and the backend calls them with the publishable key. No secret key is added anywhere. |
+| Sending email | Emails are queued in the database and sent by a scheduled database job, so the organizer's address never leaves the database and the backend needs no email code. |
 
 ## User flows
 
@@ -58,7 +60,7 @@ The creator of an event can invite people with one shareable link. Recipients do
 
 ## Data model changes
 
-The current schema is described in [docs/calendar-scheduling-schema-plan.md](docs/calendar-scheduling-schema-plan.md). These changes are needed as SQL migrations.
+The current schema is described in [calendar-scheduling-schema-plan.md](calendar-scheduling-schema-plan.md). These changes are needed as SQL migrations.
 
 ### `events`
 
@@ -100,7 +102,7 @@ Store absolute times (`timestamptz`) and show the grid in the viewer's time zone
 
 ### Guest endpoints (no login)
 
-Add to the `permitAll` rules in [SecurityConfiguration.java](backend/src/main/java/com/example/fullstacktemplate/security/SecurityConfiguration.java):
+Add to the `permitAll` rules in [SecurityConfiguration.java](../backend/src/main/java/com/example/fullstacktemplate/security/SecurityConfiguration.java):
 
 | Endpoint | Purpose |
 | --- | --- |
@@ -108,14 +110,30 @@ Add to the `permitAll` rules in [SecurityConfiguration.java](backend/src/main/ja
 | `POST /api/v1/invites/{token}/responses` | Submit name, email, accept/decline and, for tentative events, availability ranges. Returns the edit token. |
 | `PATCH /api/v1/invites/{token}/responses/me` | Update the guest's response. Requires the edit token. |
 
-Rules for these endpoints:
+#### How guest endpoints reach the database
 
-- Check the token hash, that the link hasn't been revoked, and that the event isn't cancelled or in the past.
-- Return a purpose-built response with only the fields the invite page needs.
-- Rate-limit by IP and by link to limit spam.
-- Validate that availability ranges fall inside the tentative window.
+Today the backend calls Supabase with the signed-in user's token, so RLS applies to every request ([SupabaseApiClient.java](../backend/src/main/java/com/example/fullstacktemplate/scheduling/SupabaseApiClient.java)). Guests have no token. Instead of giving the backend a Supabase secret key, which would bypass RLS entirely, guest actions go through three Postgres functions:
 
-Today the backend calls Supabase with the signed-in user's token. Guests have no token, so these endpoints need server-side access: either a Supabase secret key used only by a small guest service in the backend, or Postgres functions that check the token themselves. The secret key must never reach the frontend.
+| Function | Job |
+| --- | --- |
+| `invite_get(link_hash, edit_hash)` | Return the invite page's event details and, if the edit token matches, the guest's own response. |
+| `invite_respond(link_hash, name, email, response, edit_hash, availability)` | Create the guest's attendee row and, for tentative events, their availability. |
+| `invite_update_response(link_hash, edit_hash, name, response, availability)` | Update the response that matches the edit token. |
+
+How they work:
+
+- Each function is `SECURITY DEFINER` with an empty `search_path`, so it runs with its owner's rights and can write to tables guests otherwise can't touch.
+- Because they bypass RLS, each function does its own checks: the link exists and isn't revoked, the event isn't cancelled, deleted or already over, the inputs are valid, and availability falls inside the tentative window.
+- Each one returns only what its caller needs. Guests never receive calendar IDs, profile IDs, other guests' details or the organizer's email.
+- Only `anon` may execute them. Supabase gives new functions to `anon` and `authenticated` by default, so the migration revokes execute from `public` and `authenticated` and grants it back to `anon`.
+- The backend hashes the link token and generates and hashes the edit token, then calls the functions through PostgREST RPC with the publishable key and no `Authorization` header. Raw tokens never reach the database.
+- `invite_respond` and `invite_update_response` queue the creator's notification email inside the database (see [Email](#email)). They never return the organizer's email, because anyone holding the link can call them directly.
+
+- The frontend calls only the Spring API. However, the publishable key is public, so anyone could call these functions directly through Supabase and skip the backend. The functions must therefore be safe on their own, including the cap on responses per link. A caller still needs a valid link token, so going direct only lets them skip the backend's rate limiting.
+
+Other rules for these endpoints:
+
+- Rate-limit by IP and by link in the backend to limit spam.
 
 ### Creator endpoints (login required)
 
@@ -125,7 +143,7 @@ Today the backend calls Supabase with the signed-in user's token. Guests have no
 | `POST /api/v1/events/{eventId}/invite-link/reset` | Revoke the current link and create a new one. |
 | `DELETE /api/v1/events/{eventId}/invite-link` | Turn off invitations. |
 | `GET /api/v1/events/{eventId}/availability` | Combined availability and ranked suggested start times. |
-| `POST /api/v1/events/{eventId}/confirm-time` | Set the final time on a tentative event, update responses and email guests. |
+| `POST /api/v1/events/{eventId}/confirm-time` | Set the final time on a tentative event, update responses and queue emails to guests. |
 
 ### Email
 
@@ -135,7 +153,14 @@ Needs an email provider (for example Resend or Postmark) and a verified sending 
 - To guests, when a tentative event's time is confirmed.
 - Possibly to guests, when a confirmed event is changed or cancelled.
 
-Send emails from a queue (the schema plan already describes a `notification_deliveries` table) so a failed send doesn't fail the guest's request. Batch the creator's emails if many responses arrive close together.
+**The database sends the emails, not the backend.** The guest functions can't return the organizer's email (anyone can call them), and the backend has no secret key with which to look it up. So:
+
+- **Queue:** emails are added as rows to a queue table (`notification_deliveries` from the schema plan, or a new `notification_outbox`). The table has RLS turned on with no policies, so no API user can read it.
+- **Who queues:** the guest functions queue the creator's email. A `security definer` function that first checks `auth.uid()` owns the event queues the guest confirmation emails.
+- **Sending:** a `pg_cron` job runs every minute and sends queued rows through the provider's HTTP API using `pg_net`. It retries failures up to 3 times and can batch several responses into one email to the creator.
+- **Provider key:** stored in Supabase Vault, never in the repo or the backend's `.env`.
+
+Because emails are queued in the same transaction as the response, a failed send never fails the guest's request, and a failed response never sends an email.
 
 ## Frontend
 
