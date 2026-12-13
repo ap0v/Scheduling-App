@@ -6,6 +6,7 @@ frontend/coverage/
 frontend/*.tsbuildinfo
 frontend/.env.local
 frontend/.env.*.local
+node_modules
 
 # Backend
 backend/target/
