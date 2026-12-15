@@ -1,12 +1,18 @@
-FROM node:22-alpine
+FROM node:24-alpine
 WORKDIR /app
 
+# Run as the image's built-in non-root "node" user instead of root.
+# The build runs as this user too, so it owns .next, which Next.js writes its cache to at runtime.
+RUN chown node:node /app
+USER node
+
 # Install dependencies first so Docker can reuse this step when only code changes
-COPY package.json package-lock.json ./
+COPY --chown=node:node package.json package-lock.json ./
 RUN npm ci
 
-COPY . .
-
+# Copy only the files the build needs, so nothing else in the folder can end up in the image
+COPY --chown=node:node next.config.ts next-env.d.ts tsconfig.json ./
+COPY --chown=node:node src ./src
 
 # Next.js builds these values into the app, so they must be set before the build
 ARG NEXT_PUBLIC_SUPABASE_URL

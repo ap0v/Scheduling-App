@@ -1,18 +1,24 @@
-# Stage 1: build the jar with Maven and JDK 21
-FROM maven:3.9-eclipse-temurin-21 AS build
+# Stage 1: build the jar with JDK 21. The Maven Wrapper (mvnw) downloads the
+# Maven version pinned in .mvn/wrapper/maven-wrapper.properties.
+FROM eclipse-temurin:21-jdk AS build
 WORKDIR /app
 
-# Download dependencies first so Docker can reuse this step when only code changes
-COPY pom.xml .
-RUN mvn -B dependency:go-offline
+# Download Maven and the dependencies first so Docker can reuse this step when only code changes
+COPY mvnw pom.xml ./
+COPY .mvn .mvn
+RUN chmod +x mvnw && ./mvnw -B dependency:go-offline
 
 COPY src ./src
-RUN mvn -B package -DskipTests
+RUN ./mvnw -B package -DskipTests
 
 # Stage 2: run the jar on a smaller image that has only the Java runtime
 FROM eclipse-temurin:21-jre
 WORKDIR /app
+
+# Run as a dedicated non-root user instead of root
+RUN useradd --system --user-group spring
 COPY --from=build /app/target/*.jar app.jar
+USER spring
 
 EXPOSE 8080
 ENTRYPOINT ["java", "-XX:MaxRAMPercentage=75", "-jar", "app.jar"]
