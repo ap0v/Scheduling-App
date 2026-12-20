@@ -23,6 +23,9 @@ public class InviteLinkService {
     private static final String TABLE_EVENT_INVITE_LINKS = "event_invite_links";
     private static final String RPC_RESET_INVITE_LINK = "reset_invite_link";
     private static final String FIELD_CREATED_AT = "created_at";
+    private static final String FIELD_EVENT_ID = "event_id";
+    private static final String FIELD_REVOKED_AT = "revoked_at";
+    private static final String FILTER_IS_NULL = "is.null";
 
     private final SupabaseApiClient supabase;
     private final ObjectMapper objectMapper;
@@ -53,7 +56,7 @@ public class InviteLinkService {
 
         String token = InviteTokens.newToken();
         ObjectNode row = objectMapper.createObjectNode();
-        row.put("event_id", eventId.toString());
+        row.put(FIELD_EVENT_ID, eventId.toString());
         row.put("token_hash", InviteTokens.hash(token));
 
         JsonNode inserted;
@@ -108,10 +111,10 @@ public class InviteLinkService {
     /** Turns invitations off by revoking the active link. Does nothing if there is none. */
     public void disable(AuthenticatedUser user, UUID eventId) {
         ObjectNode change = objectMapper.createObjectNode();
-        change.put("revoked_at", Instant.now().toString());
+        change.put(FIELD_REVOKED_AT, Instant.now().toString());
         supabase.updateMinimal(TABLE_EVENT_INVITE_LINKS, user, Map.of(
-                "event_id", "eq." + eventId,
-                "revoked_at", "is.null"), change);
+                FIELD_EVENT_ID, "eq." + eventId,
+                FIELD_REVOKED_AT, FILTER_IS_NULL), change);
     }
 
     /**
@@ -125,7 +128,7 @@ public class InviteLinkService {
         ObjectNode event = firstRow(supabase.get(TABLE_EVENTS, user, Map.of(
                 "select", "id,status",
                 "id", "eq." + eventId,
-                "deleted_at", "is.null")));
+                "deleted_at", FILTER_IS_NULL)));
         if (event == null) {
             throw new ApiException(HttpStatus.NOT_FOUND, "resource_not_found",
                     "The requested event was not found.");
@@ -141,8 +144,8 @@ public class InviteLinkService {
     private ObjectNode activeLink(AuthenticatedUser user, UUID eventId) {
         return firstRow(supabase.get(TABLE_EVENT_INVITE_LINKS, user, Map.of(
         "select", "id,created_at",
-        "event_id", "eq." + eventId,
-        "revoked_at", "is.null")));
+        FIELD_EVENT_ID, "eq." + eventId,
+        FIELD_REVOKED_AT, FILTER_IS_NULL)));
     }
 
     /** The first row of a PostgREST response, or null if there is none. */

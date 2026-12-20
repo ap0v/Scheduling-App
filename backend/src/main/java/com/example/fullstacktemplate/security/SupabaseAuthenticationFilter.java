@@ -25,7 +25,7 @@ import jakarta.servlet.http.HttpServletResponse;
 public class SupabaseAuthenticationFilter extends OncePerRequestFilter {
 
     private static final String API_V1_PREFIX = "/api/v1/";
-    private static final String GREETING_PATH = "/api/v1/greeting";
+    private static final String GREETING_PATH = API_V1_PREFIX + "greeting";
 
     private final SupabaseApiClient supabase;
     private final ApiErrorResponder errors;

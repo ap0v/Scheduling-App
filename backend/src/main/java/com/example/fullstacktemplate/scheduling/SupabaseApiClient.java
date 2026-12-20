@@ -31,6 +31,7 @@ import tools.jackson.databind.node.NullNode;
 public class SupabaseApiClient {
 
     private static final Duration REQUEST_TIMEOUT = Duration.ofSeconds(15);
+    private static final String PREFER_RETURN_REPRESENTATION = "return=representation";
 
     private final SupabaseProperties properties;
     private final ObjectMapper objectMapper;
@@ -73,7 +74,7 @@ public class SupabaseApiClient {
 
     public JsonNode insert(String table, AuthenticatedUser user, JsonNode body) {
         return request("POST", restPath(table), user.accessToken(), Map.of(), body,
-                "return=representation");
+                PREFER_RETURN_REPRESENTATION);
     }
 
     public JsonNode upsert(String table, AuthenticatedUser user, JsonNode body, Map<String, String> query) {
@@ -83,7 +84,7 @@ public class SupabaseApiClient {
 
     public JsonNode update(String table, AuthenticatedUser user, Map<String, String> query, JsonNode body) {
         return request("PATCH", restPath(table), user.accessToken(), query, body,
-                "return=representation");
+                PREFER_RETURN_REPRESENTATION);
     }
 
     /**
@@ -97,7 +98,7 @@ public class SupabaseApiClient {
 
     public JsonNode delete(String table, AuthenticatedUser user, Map<String, String> query) {
         return request("DELETE", restPath(table), user.accessToken(), query, null,
-                "return=representation");
+                PREFER_RETURN_REPRESENTATION);
     }
 
     private JsonNode request(
