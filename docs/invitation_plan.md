@@ -142,7 +142,8 @@ Other rules for these endpoints:
 
 | Endpoint | Purpose |
 | --- | --- |
-| `POST /api/v1/events/{eventId}/invite-link` | Create the link, or return the active one. |
+| `GET /api/v1/events/{eventId}/invite-link` | Whether invitations are on, and when the active link was created. Never returns the token. |
+| `POST /api/v1/events/{eventId}/invite-link` | Create the link and return its token. Fails with 409 if the event already has an active link, because only the token's hash is stored, so the existing token can't be shown again. |
 | `POST /api/v1/events/{eventId}/invite-link/reset` | Revoke the current link and create a new one. |
 | `DELETE /api/v1/events/{eventId}/invite-link` | Turn off invitations. |
 | `GET /api/v1/events/{eventId}/availability` | Combined availability and ranked suggested start times. |
