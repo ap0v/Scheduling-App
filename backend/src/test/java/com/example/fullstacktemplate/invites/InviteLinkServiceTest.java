@@ -1,7 +1,9 @@
 package com.example.fullstacktemplate.invites;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyMap;
 import static org.mockito.ArgumentMatchers.eq;
@@ -14,11 +16,15 @@ import static org.mockito.Mockito.when;
 import com.example.fullstacktemplate.api.ApiException;
 import com.example.fullstacktemplate.scheduling.AuthenticatedUser;
 import com.example.fullstacktemplate.scheduling.SupabaseApiClient;
+import java.time.Instant;
 import java.util.UUID;
 import org.junit.jupiter.api.Test;
+import org.mockito.ArgumentCaptor;
 import org.springframework.http.HttpStatus;
 
+import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.ObjectMapper;
+import tools.jackson.databind.node.NullNode;
 import tools.jackson.databind.node.ObjectNode;
 
 class InviteLinkServiceTest {
@@ -74,7 +80,20 @@ class InviteLinkServiceTest {
      */
     @Test
     void createReportsExistingActiveLinkAsConflict() {
-        // TODO
+        UUID eventId = UUID.randomUUID();
+        ObjectNode event = objectMapper.createObjectNode()
+                .put("id", eventId.toString())
+                .put("status", "confirmed");
+        when(supabase.get(eq("events"), any(), anyMap()))
+                .thenReturn(objectMapper.createArrayNode().add(event));
+        when(supabase.insert(eq("event_invite_links"), any(), any()))
+                .thenThrow(new ApiException(HttpStatus.CONFLICT, "supabase_conflict",
+                        "Supabase could not apply the change."));
+
+        ApiException exception = assertThrows(ApiException.class, () -> service.create(user(), eventId));
+
+        assertEquals(HttpStatus.CONFLICT, exception.status());
+        assertEquals("invite_link_exists", exception.code());
     }
 
     /**
@@ -83,7 +102,19 @@ class InviteLinkServiceTest {
      */
     @Test
     void createRejectsEmptyInsertResponse() {
-        // TODO
+        UUID eventId = UUID.randomUUID();
+        ObjectNode event = objectMapper.createObjectNode()
+                .put("id", eventId.toString())
+                .put("status", "confirmed");
+        when(supabase.get(eq("events"), any(), anyMap()))
+                .thenReturn(objectMapper.createArrayNode().add(event));
+        when(supabase.insert(eq("event_invite_links"), any(), any()))
+                .thenReturn(objectMapper.createArrayNode());
+
+        ApiException exception = assertThrows(ApiException.class, () -> service.create(user(), eventId));
+
+        assertEquals(HttpStatus.BAD_GATEWAY, exception.status());
+        assertEquals("invalid_supabase_response", exception.code());
     }
 
     /**
@@ -93,7 +124,28 @@ class InviteLinkServiceTest {
      */
     @Test
     void createStoresOnlyTheHashOfTheReturnedToken() {
-        // TODO
+        UUID eventId = UUID.randomUUID();
+        ObjectNode event = objectMapper.createObjectNode()
+                .put("id", eventId.toString())
+                .put("status", "confirmed");
+        when(supabase.get(eq("events"), any(), anyMap()))
+                .thenReturn(objectMapper.createArrayNode().add(event));
+        ObjectNode insertedRow = objectMapper.createObjectNode()
+                .put("created_at", "2026-12-22T10:15:30.123456+00:00");
+        when(supabase.insert(eq("event_invite_links"), any(), any()))
+                .thenReturn(objectMapper.createArrayNode().add(insertedRow));
+
+        InviteLink link = service.create(user(), eventId);
+
+        ArgumentCaptor<JsonNode> rowCaptor = ArgumentCaptor.forClass(JsonNode.class);
+        verify(supabase).insert(eq("event_invite_links"), any(), rowCaptor.capture());
+        JsonNode sentRow = rowCaptor.getValue();
+        assertEquals(eventId.toString(), sentRow.path("event_id").asString());
+        assertEquals(InviteTokens.hash(link.token()), sentRow.path("token_hash").asString());
+        assertFalse(sentRow.toString().contains(link.token()));
+
+        assertTrue(InviteTokens.isWellFormed(link.token()));
+        assertEquals(Instant.parse("2026-12-22T10:15:30.123456Z"), link.createdAt());
     }
 
     // ---------------------------------------------------------------------------------------------
@@ -106,7 +158,28 @@ class InviteLinkServiceTest {
      */
     @Test
     void resetPassesOnlyTheHashOfTheReturnedTokenToTheRpc() {
-        // TODO
+        UUID eventId = UUID.randomUUID();
+        ObjectNode event = objectMapper.createObjectNode()
+                .put("id", eventId.toString())
+                .put("status", "confirmed");
+        when(supabase.get(eq("events"), any(), anyMap()))
+                .thenReturn(objectMapper.createArrayNode().add(event));
+        // The RPC returns a single object, not an array of rows.
+        ObjectNode rpcResult = objectMapper.createObjectNode()
+                .put("created_at", "2026-12-22T10:15:30.123456+00:00");
+        when(supabase.rpc(eq("reset_invite_link"), any(), any())).thenReturn(rpcResult);
+
+        InviteLink link = service.reset(user(), eventId);
+
+        ArgumentCaptor<JsonNode> parametersCaptor = ArgumentCaptor.forClass(JsonNode.class);
+        verify(supabase).rpc(eq("reset_invite_link"), any(), parametersCaptor.capture());
+        JsonNode sentParameters = parametersCaptor.getValue();
+        assertEquals(eventId.toString(), sentParameters.path("p_event_id").asString());
+        assertEquals(InviteTokens.hash(link.token()), sentParameters.path("p_token_hash").asString());
+        assertFalse(sentParameters.toString().contains(link.token()));
+
+        assertTrue(InviteTokens.isWellFormed(link.token()));
+        assertEquals(Instant.parse("2026-12-22T10:15:30.123456Z"), link.createdAt());
     }
 
     /**
@@ -115,7 +188,21 @@ class InviteLinkServiceTest {
      */
     @Test
     void resetReportsEventDeletedDuringResetAsNotFound() {
-        // TODO
+        UUID eventId = UUID.randomUUID();
+        ObjectNode event = objectMapper.createObjectNode()
+                .put("id", eventId.toString())
+                .put("status", "confirmed");
+        when(supabase.get(eq("events"), any(), anyMap()))
+                .thenReturn(objectMapper.createArrayNode().add(event));
+        // A SQL null comes back as the JSON body "null", which the client parses to a NullNode.
+        when(supabase.rpc(eq("reset_invite_link"), any(), any())).thenReturn(NullNode.getInstance());
+
+        ApiException exception = assertThrows(ApiException.class, () -> service.reset(user(), eventId));
+
+        assertEquals(HttpStatus.NOT_FOUND, exception.status());
+        assertEquals("resource_not_found", exception.code());
+        // The ownership check throws the same 404, so make sure this one came after the RPC.
+        verify(supabase).rpc(eq("reset_invite_link"), any(), any());
     }
 
     /**
@@ -124,7 +211,18 @@ class InviteLinkServiceTest {
      */
     @Test
     void resetRejectsResponseWithoutCreatedAt() {
-        // TODO
+        UUID eventId = UUID.randomUUID();
+        ObjectNode event = objectMapper.createObjectNode()
+                .put("id", eventId.toString())
+                .put("status", "confirmed");
+        when(supabase.get(eq("events"), any(), anyMap()))
+                .thenReturn(objectMapper.createArrayNode().add(event));
+        when(supabase.rpc(eq("reset_invite_link"), any(), any())).thenReturn(objectMapper.createObjectNode());
+
+        ApiException exception = assertThrows(ApiException.class, () -> service.reset(user(), eventId));
+
+        assertEquals(HttpStatus.BAD_GATEWAY, exception.status());
+        assertEquals("invalid_supabase_response", exception.code());
     }
 
     private AuthenticatedUser user() {
