@@ -25,13 +25,34 @@ import tools.jackson.databind.node.NullNode;
  *
  * <p>Every data call uses the caller's verified access token rather than a
  * service-role key. That keeps the SQL migration's Row Level Security policies
- * active for the backend API as well as for browser clients.</p>
+ * active for the backend API as well as for browser clients. The one exception
+ * is {@link #anonymousRpc}, which sends no token at all and so runs as the anon
+ * role.</p>
  */
 @Component
 public class SupabaseApiClient {
 
     private static final Duration REQUEST_TIMEOUT = Duration.ofSeconds(15);
     private static final String PREFER_RETURN_REPRESENTATION = "return=representation";
+
+    /**
+     * Errors that database functions raise on purpose, and the message shown for each. Each one has a
+     * fixed snake_case message, which becomes the API error code, and a "PTxxx" errcode, from which
+     * PostgREST sets HTTP status xxx. See the table at the top of
+     * supabase/migrations/20261223224743_invite_guest_functions.sql.
+     */
+    private static final Map<String, String> FUNCTION_ERROR_MESSAGES = Map.ofEntries(
+            Map.entry("invalid_invite_link", "This invite link is invalid or has been turned off."),
+            Map.entry("event_cancelled", "This event has been cancelled."),
+            Map.entry("event_ended", "This event has already ended."),
+            Map.entry("invalid_name", "Enter a name of 1 to 100 characters."),
+            Map.entry("invalid_email", "Enter a valid email address."),
+            Map.entry("invalid_response", "Choose Accept, Maybe or Decline."),
+            Map.entry("invalid_edit_token", "The edit token is invalid."),
+            Map.entry("already_responded",
+                    "You've already responded to this invitation. Ask the organizer if you need to change it."),
+            Map.entry("invite_full", "This invitation has reached its limit of 200 responses."),
+            Map.entry("not_found", "Your response wasn't found. The organizer may have removed it."));
 
     private final SupabaseProperties properties;
     private final ObjectMapper objectMapper;
@@ -69,7 +90,16 @@ public class SupabaseApiClient {
     }
 
     public JsonNode rpc(String function, AuthenticatedUser user, JsonNode body) {
-        return request("POST", "/rest/v1/rpc/" + function, user.accessToken(), Map.of(), body, null);
+        return request("POST", rpcPath(function), user.accessToken(), Map.of(), body, null);
+    }
+
+    /**
+     * Calls a database function without a user. The request has no Authorization header, so PostgREST runs
+     * the function as the anon role. Use it only for functions granted to anon, such as the invite guest
+     * functions, which do their own checks.
+     */
+    public JsonNode anonymousRpc(String function, JsonNode body) {
+        return request("POST", rpcPath(function), null, Map.of(), body, null);
     }
 
     public JsonNode insert(String table, AuthenticatedUser user, JsonNode body) {
@@ -101,6 +131,12 @@ public class SupabaseApiClient {
                 PREFER_RETURN_REPRESENTATION);
     }
 
+    /**
+     * Sends one request to Supabase.
+     *
+     * @param accessToken the caller's verified access token, or null to send no Authorization header and
+     *        call as the anon role
+     */
     private JsonNode request(
             String method,
             String path,
@@ -124,8 +160,10 @@ public class SupabaseApiClient {
         HttpRequest.Builder request = HttpRequest.newBuilder(buildUri(path, query))
                 .timeout(REQUEST_TIMEOUT)
                 .header("apikey", properties.publishableKey())
-                .header("Authorization", "Bearer " + accessToken)
                 .header("Accept", "application/json");
+        if (accessToken != null) {
+            request.header("Authorization", "Bearer " + accessToken);
+        }
         if (body != null) {
             request.header("Content-Type", "application/json");
         }
@@ -138,7 +176,7 @@ public class SupabaseApiClient {
                     request.method(method, publisher).build(),
                     HttpResponse.BodyHandlers.ofString());
             if (response.statusCode() < 200 || response.statusCode() >= 300) {
-                throw supabaseFailure(response.statusCode(), response.body());
+                throw supabaseFailure(response.statusCode(), response.body(), accessToken == null);
             }
             return parseBody(response.body());
         } catch (IOException exception) {
@@ -205,19 +243,41 @@ public class SupabaseApiClient {
         }
     }
 
-    private ApiException supabaseFailure(int statusCode, String body) {
+    /**
+     * Turns a Supabase error response into an ApiException that is safe to return to the client.
+     *
+     * @param anonymous true if the request had no Authorization header
+     */
+    private ApiException supabaseFailure(int statusCode, String body, boolean anonymous) {
+        String remoteCode = "";
         String remoteMessage = "";
         try {
             JsonNode error = objectMapper.readTree(body);
+            remoteCode = error.path("code").asString("").trim();
             remoteMessage = error.path("message").asString("").trim();
         } catch (JacksonException ignored) {
             // A non-JSON error page is still handled below without exposing it.
+        }
+
+        // An error a database function raised on purpose, such as already_responded. PostgREST has already
+        // set the status from its PTxxx errcode, so pass both on.
+        HttpStatus status = HttpStatus.resolve(statusCode);
+        String functionErrorMessage = FUNCTION_ERROR_MESSAGES.get(remoteMessage);
+        if (functionErrorMessage != null && status != null && status.is4xxClientError()
+                && remoteCode.equals("PT" + statusCode)) {
+            return new ApiException(status, remoteMessage, functionErrorMessage);
         }
 
         String suffix = remoteMessage.isBlank() ? "." : ": " + remoteMessage;
         if (statusCode == 400 || statusCode == 422) {
             return new ApiException(HttpStatus.BAD_REQUEST, "supabase_rejected_request",
                     "Supabase rejected the request" + suffix);
+        }
+        if (statusCode == 401 && anonymous) {
+            // There was no user token to reject, so Supabase refused the publishable key or anon may not run
+            // the function. Either way it is the server's fault, not the caller's.
+            return new ApiException(HttpStatus.BAD_GATEWAY, "supabase_request_failed",
+                    "Supabase could not complete the request.");
         }
         if (statusCode == 401) {
             return new ApiException(HttpStatus.UNAUTHORIZED, "invalid_access_token",
@@ -255,5 +315,9 @@ public class SupabaseApiClient {
 
     private String restPath(String table) {
         return "/rest/v1/" + table;
+    }
+
+    private String rpcPath(String function) {
+        return "/rest/v1/rpc/" + function;
     }
 }
